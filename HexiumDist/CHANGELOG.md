@@ -1,13 +1,40 @@
-<div align="center">
+# Changelog
 
-# 📜 Changelog
-**The Raven's Call** — RavenIron
+## [1.7.4] - The Raven Counts Quietly
 
-</div>
+*A server-side smoothness fix. Update the server only: no config, API shape or dashboard changes.*
+
+### 🩹 Fixed
+- **The world census no longer makes the server stutter.** Every `CensusIntervalMinutes` (5 by default) the mod counts every object in the world, and through 1.7.3 it did that in one go. On a small home server with 846,000 objects that was one frame of 118 ms every five minutes, a short stop that every player felt. The count is now spread over many frames, about 1 ms in each, and goes on for a few seconds. The larger your world and the slower your server, the more this helps.
+- **What is counted has not changed.** The numbers, the lists and their order are the same as in 1.7.3. The dashboard and `/api/census` keep the last finished count until the next one is complete, so nobody ever sees half a count. Something built or destroyed while a count runs is counted once or not at all, never twice.
+
+### Changed
+- `duration_ms` in `/api/census` (the "in M ms" under the dashboard's World panel) and the server log's "World census: N objects in M ms" are still the server time the count used, now added up over its frames. From start to finish a count takes longer than that.
+- With a hosted dashboard (`PushUrl`), the first push after a server start waits for the first count, a few seconds, so it still carries a whole census.
+- The package now also holds `TheRavensCall.pdb`, the debug symbols for this DLL.
+
+### Tested
+- `dotnet build -c Release`, 0 warnings, 0 errors; reference check clean against the Valheim 1.0.32 client and server assemblies.
+- On a copy of a real world (804,801 objects, Valheim 1.0.32 dedicated server on Linux, nobody online, a count every minute for five minutes): 1.7.3 took one frame of 46 to 48 ms for each of the 5 counts; 1.7.4 used at most 1.02 ms of any frame, spread over 60 frames, 2 seconds from start to finish. The first count after a start also sorts the game's object types: at most 3.2 ms in one frame, once.
+- Same world, same frame, 1.7.3 and 1.7.4 side by side: the two answers are identical, all 7 groups, 13 builders, 69 portals, 17 beds and 31 wards. Again after thousands of objects had come and gone.
+- Six counts while 150 objects were created and up to 120 destroyed in every frame: none seen twice, none of the lasting ones missed, every count ended. A new world, the census switched off and an error in the middle of a count each ended that count without publishing it, and the next count was whole. The server stopped in the middle of a count: the world save completed.
+- **Not run:** anything with real players online.
 
 ---
 
-## 🟢 [1.7.2] — Rebuilt for Valheim 1.0.21
+## [1.7.3] - Zero-Allocation World Census
+
+*A server-side memory fix for large worlds. No config, API shape or dashboard changes.*
+
+### 🩹 Fixed
+- **World census no longer allocates a full-world `List<ZDO>` copy on every tick.** Through 1.7.2, `Companion.GetAllZDOs()` copied all of `ZDOMan.m_objectsByID.Values` into a brand-new `List<ZDO>` on every `WorldCensus` run (and in `TimerTracker.GetJson()`). On a 7-million-ZDO world at the default 5-minute `CensusIntervalMinutes`, that allocated a ~56 MiB contiguous `ZDO[]` array every 5 minutes (~2.7 GiB of large-object churn every 4 hours), fragmenting Mono's conservative, non-compacting Boehm GC heap and driving steady RAM swell even on an empty server. `Companion.GetZDODictionary()` now caches the reflected `FieldInfo` and returns `m_objectsByID` directly for read-only iteration on the main thread via `Dictionary<ZDOID, ZDO>.ValueCollection`'s zero-allocation struct enumerator.
+
+### Tested
+- `dotnet build -c Release`, 0 warnings, 0 errors.
+
+---
+
+## [1.7.2] - Rebuilt for Valheim 1.0.21
 
 *A compatibility release. No config, API shape or dashboard changes.*
 
@@ -22,7 +49,7 @@
 
 ---
 
-## 🟢 [1.7.1] — The Raven Missed Something
+## [1.7.1] - The Raven Missed Something
 
 *One wrong number, fixed. No config, API shape or dashboard changes.*
 
@@ -40,7 +67,7 @@
 
 ---
 
-## 🟢 [1.7.0] — The Raven Gives Names
+## [1.7.0] - The Raven Gives Names
 
 *The store README has claimed since early on that "players can unlock many titles and equip their preferred epithet." Until now that wasn't true — `PlayerRecord.ActiveTitle` was set once, the moment a player's first title was earned, and never changed again. 1.7.0 lets a player pick, from the titles they've actually earned, which one the server uses when it names them — in its Discord and Chronicle narration and on the dashboard and export. Nothing changes on the in-game nameplate.*
 
@@ -66,7 +93,7 @@
 
 ---
 
-## 🟢 [1.6.1] — The Raven Guards the Season
+## [1.6.1] - The Raven Guards the Season
 
 *One admin-facing fix and the store README's new FAQ. No config, API or dashboard changes.*
 
@@ -85,7 +112,7 @@
 
 ---
 
-## 🟢 [1.6.0] — The Raven Carries Word
+## [1.6.0] - The Raven Carries Word
 
 *On a rented game server (Nitrado, G-Portal and the like) the admin gets the game's ports, a web panel and FTP — no shell, no way to open the dashboard's port — so `http://localhost:2112` is unreachable from anywhere. 1.6.0 pushes the mod's data out over HTTPS instead: a small receiver site built from `hosting/netlify/` keeps the latest copy (RavenIron runs one for its own servers; other admins deploy their own), and the same dashboard page reads from it. With `PushUrl` empty (the default) nothing changes: 1.6.0 on a home server behaves exactly like 1.5.0.*
 
@@ -110,7 +137,7 @@
 
 ---
 
-## 🟢 [1.5.0] — The Raven Counts the Halls
+## [1.5.0] - The Raven Counts the Halls
 
 *A world census now runs on the server on a timer and feeds a new World panel on the dashboard. `/api/state` and the BarrkBOT export are untouched — the census is a new route only.*
 
@@ -131,7 +158,7 @@
 
 ---
 
-## 🟢 [1.4.2] — The Raven Minds the Edges
+## [1.4.2] - The Raven Minds the Edges
 
 *The four follow-ups the 1.4.1 pre-publish review left open, plus the hardening this branch's own review added — all in the season and Chronicle bookkeeping, none of it reachable in normal play on a dedicated server. No config, API or dashboard changes.*
 
@@ -147,7 +174,7 @@
 
 ---
 
-## 🟢 [1.4.1] — The Raven Keeps Writing
+## [1.4.1] - The Raven Keeps Writing
 
 *Two logging failures found live on the Storm10 1.0.12 testbed on 2026-09-21 (`docs/TESTPLAN-storm10-2026-09-21.md`): a season name with a trailing period silently killed Chronicle disk logging for the rest of the season, and the shutdown line/session summary only wrote when the engine happened to tear the plugin down before its own networking. Both fixed, plus two dashboard wording fixes. No config or API changes.*
 
@@ -164,7 +191,7 @@
 
 ---
 
-## 🟢 [1.4.0] — The Raven Remembers
+## [1.4.0] - The Raven Remembers
 
 *The dashboard's front door now says what's actually happening: a recent-events feed and live season standings, both from a new `/api/activity` endpoint. Getting there meant fixing three pre-existing bugs the feature depends on — raids never registered on a dedicated server, a mid-season restart lost the Chronicle to the wrong folder and leaked a file handle, and the season start time could drift by the host's UTC offset. `/api/state` and the BarrkBOT export are untouched.*
 
@@ -192,7 +219,7 @@
 
 ---
 
-## 🟢 [1.3.0] — The Raven Speaks Plainly
+## [1.3.0] - The Raven Speaks Plainly
 
 *`/api/state` is now exactly the BarrkBOT export. Breaking for anything reading the old shape; the bundled dashboard page was the only consumer, and it is rebuilt for the new shape in this release (see Dashboard below). Works with WhereTheCrowFlies 1.1.1 (the published client) and newer; nothing on the wire between the client mod and server changes.*
 
@@ -219,7 +246,7 @@
 
 ---
 
-## 🟢 [1.2.4] — The Raven Bars the Door
+## [1.2.4] - The Raven Bars the Door
 
 *The should-fix batch from the 2026-09-15 review. 1.2.3 was never released, so this can ship as the first build after 1.2.2. Nothing on the wire changes shape and no BarrkBOT field is renamed. Pairs with WhereTheCrowFlies 1.1.3 for the console routing; every older client still works.*
 
@@ -240,7 +267,7 @@
 
 ---
 
-## 🟢 [1.2.3] — The Raven Checks the Messenger
+## [1.2.3] - The Raven Checks the Messenger
 
 *Five findings from the 2026-09-15 review of the pair, all on the server. Nothing on the wire changes shape and no BarrkBOT field is renamed; a 1.1.1 client still talks to this server unchanged.*
 
@@ -256,7 +283,7 @@
 
 ---
 
-## 🟢 [1.2.2] — The Raven Learns the Tenth World
+## [1.2.2] - The Raven Learns the Tenth World
 
 *Valheim 1.0.7 landed and the crow started counting a hundred new things. The raven's ledger had room for two hundred lines; the crow now sends two hundred and five.*
 
@@ -271,7 +298,7 @@
 
 ---
 
-## 🟢 [1.2.1] — Trusting the Crow's Count
+## [1.2.1] - Trusting the Crow's Count
 
 *A maintenance pass, caught while rejoining a multi-mod build session: the raven still answered to its old companion's name at startup, its own dashboard doubted the very telemetry it exists to relay, and the project's build had quietly broken the day it moved into a new nest.*
 
@@ -282,7 +309,7 @@
 
 ---
 
-## 🟢 [1.2.0] — Muninn Finally Listens to Both Ears
+## [1.2.0] - Muninn Finally Listens to Both Ears
 
 *`WhereTheCrowFlies` had been broadcasting a full second RPC channel (`RavensCall_EventReport_V2`) since its own 1.0.1 — kills, deaths, damage, building, crafting, harvesting, consumables, world events, and every one of Valheim's ~105 built-in player stats — and this mod only ever registered a listener for the old `RavensCall_CombatReport_V1` channel. An unregistered routed RPC is a silent no-op in Valheim, so none of it errored; it just vanished. A player with 123 lifetime kills and 266 hits on their own Stats screen showed 0 of either here. This release registers the other ear.*
 
@@ -297,17 +324,17 @@
 
 ---
 
-## 🟢 [1.1.1] — Official Studio Portal & Metadata Sync
+## [1.1.1] - Official Studio Portal & Metadata Sync
 
 *Synchronized release metadata across the RavenIron mod suite, linking the server mod to the official studio portal and setting the foundation for unified telemetry with companion client releases.*
 
 ### 🌐 Metadata & Links
-- **Website URL updated** to the official RavenIron studio portal (`https://ravenirongames.rglmobile1.workers.dev/`), matching the client companion mod *WhereTheCrowFlies*.
+- **Website URL updated** to the official RavenIron studio portal (`https://ravenirongames.com/`), matching the client companion mod *WhereTheCrowFlies*.
 - **Version bump to 1.1.1** across `manifest.json`, `PluginVersion`, and distribution archives.
 
 ---
 
-## 🟢 [1.1.0] — The Raven Learns to Listen
+## [1.1.0] - The Raven Learns to Listen
 
 *What 1.0.0 called "server-authoritative combat resolution" was, it turns out, resolution that never ran. `Character.Damage` and `Character.OnDeath` fire on whichever client owns the fight — never the dedicated server — so every kill, death, damage, and catch counter has read zero since launch, for every player, every day. The server was never blind by choice; it just never received a signal. This release gives it one.*
 
@@ -329,7 +356,7 @@ A full day of live play across 28 players produced 11 joins, 5 leaves, and not o
 
 ---
 
-## 🟢 [1.0.0] — The Two Ravens Become One
+## [1.0.0] - The Two Ravens Become One
 
 *RavenIron's first release. Not a new mod so much as a merger and a rebirth: two older birds — `SkaldSaga`, who narrated the saga, and `SteveCompanionMod`, who kept the ledger — folded into one raven and sent out from a new hall.*
 

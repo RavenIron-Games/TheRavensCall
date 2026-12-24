@@ -19,6 +19,11 @@
          is checked out. The SDK maps each source root to /_/, /_1/, … in
          the DLL, the PDB and the PDB's Source Link table alike. -->
     <DeterministicSourcePaths>true</DeterministicSourcePaths>
+    <!-- The PDB is shipped beside the DLL since 1.7.4 (studio rule), so it
+         must not point at a commit that may not hold these sources, and the
+         build must not depend on git. -->
+    <EnableSourceLink>false</EnableSourceLink>
+    <EnableSourceControlManagerQueries>false</EnableSourceControlManagerQueries>
 
     <!-- *** CRITICAL: produce ONLY  *** -->
     <AssemblyName>TheRavensCall</AssemblyName>

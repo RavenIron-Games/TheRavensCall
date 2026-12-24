@@ -2,7 +2,7 @@
 # 🐦‍⬛ The Raven's Call
 
 ![THE RAVEN'S CALL](https://img.shields.io/badge/THE_RAVEN%27S_CALL-YOUR_SERVER_REMEMBERS_EVERYTHING-c9a227?style=for-the-badge&labelColor=1b1b1b)
-![VERSION](https://img.shields.io/badge/VERSION-1.7.2-8b1e1e?style=for-the-badge&labelColor=1b1b1b)
+![VERSION](https://img.shields.io/badge/VERSION-1.7.4-8b1e1e?style=for-the-badge&labelColor=1b1b1b)
 ![SERVER SIDE](https://img.shields.io/badge/SERVER--SIDE-PLAYERS_ADD_WHERETHECROWFLIES-1f4e79?style=for-the-badge&labelColor=1b1b1b)
 
 > *Odin kept two ravens. Huginn flew out each dawn to see what moved in Midgard; Muninn stayed close to hold what had already happened. The Raven's Call is Muninn, perched on your dedicated server, keeping the chronicle of every fallen god and every Viking's saga. Its companion, **[WhereTheCrowFlies](https://valheim.thunderstore.io/package/RavenIron/WhereTheCrowFlies)**, is Huginn, flying beside your players and carrying the news home.*
@@ -15,14 +15,14 @@ It runs on the server alone. A dedicated server never sees combat, so each playe
 
 ---
 
-![NEW IN 1.7.2](https://img.shields.io/badge/NEW_IN_1.7.2-VALHEIM_1.0.21-8b1e1e?style=for-the-badge&labelColor=1b1b1b)
+![NEW IN 1.7.4](https://img.shields.io/badge/NEW_IN_1.7.4-NO_MORE_CENSUS_HITCH-8b1e1e?style=for-the-badge&labelColor=1b1b1b)
 
-**This version is The Raven's Call built for Valheim 1.0.21.**
+**The world census no longer makes the server stutter.**
 
 | You | It |
 |---|---|
-| **Update the server and your players together** | Valheim 1.0.21 uses network version 41: the server and every player's game must be on it to meet |
-| **Keep your settings and records** | nothing else changes: the same settings, the same API, the same dashboard |
+| **Update the server only** | no client update, no config change, no API or dashboard change |
+| **Play through a census without noticing it** | the count is spread over many server frames, about a thousandth of a second in each. Before, a small server with a large world stood still for a moment every five minutes, and every player felt it |
 
 ---
 
@@ -188,7 +188,7 @@ It runs on the server alone. A dedicated server never sees combat, so each playe
 <details>
 <summary>📖 <b>Read the saga</b> — what it costs the server</summary>
 
-**A short hitch every few minutes.** The census walks the loaded world's objects on a timer, every 5 minutes by default (`CensusIntervalMinutes`). A real server with about 1.1 million objects finishes in under half a second. Set it to `0` to turn it off; the dashboard then says so in one line.
+**About a thousandth of a second per server frame, for a few seconds, every few minutes.** The census walks the loaded world's objects on a timer, every 5 minutes by default (`CensusIntervalMinutes`). It counts a little in each frame and shows the new numbers when it is done; until then the dashboard keeps the last ones. Set it to `0` to turn it off; the dashboard then says so in one line.
 
 </details>
 

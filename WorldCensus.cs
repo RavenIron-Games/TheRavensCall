@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Reflection;
 using System.Text;
 using UnityEngine;
 
@@ -10,13 +11,16 @@ namespace TheRavensCall
 {
     // ═════════════════════════════════════════════════════════════════════════
     // WORLD CENSUS — 1.5.0 (docs/SCOPE-1.5.0.md). A periodic walk of every ZDO
-    // in the loaded world (Companion.GetAllZDOs, reused here) that classifies
+    // in the loaded world (Companion.GetZDODictionary, iterated in place with
+    // zero large-array allocation since 1.7.3, and a slice of about 1 ms per
+    // server frame since 1.7.4 — see "One count, many frames") that classifies
     // each object by component — not by name, so modded portals/beds/wards/
     // ships/carts/chests/stations count for free (§2.1) — into seven groups,
     // tallies totals and per-builder counts, and lists portals/beds/wards
     // individually with position. Served by GET /api/census (Companion.cs)
-    // from a cache this class rebuilds on the main thread, from
-    // Companion.PollAllPlayers, on its own CensusIntervalMinutes schedule —
+    // from a cache this class rebuilds on the main thread: started from
+    // Companion.PollAllPlayers on its own CensusIntervalMinutes schedule,
+    // worked off by Step() from Patch_ZNetUpdate, swapped in once complete —
     // never a live walk from an HTTP worker thread, same discipline as
     // Companion._stateCache/_activityCache.
     //
@@ -56,45 +60,36 @@ namespace TheRavensCall
         }
         private static Dictionary<int, PrefabInfo> _prefabGroups;
 
-        private static void EnsurePrefabGroups()
+        private static void ClassifyPrefab(GameObject prefab, Dictionary<int, PrefabInfo> map)
         {
-            if (_prefabGroups != null) return;
-            if (ZNetScene.instance == null) return; // try again on the next scheduled run
+            if (prefab == null) return;
 
-            var map = new Dictionary<int, PrefabInfo>();
-            foreach (var prefab in ZNetScene.instance.m_prefabs)
+            string group = null;
+            string portalKind = null;
+            if (prefab.GetComponent<TeleportWorld>() != null)
             {
-                if (prefab == null) continue;
-
-                string group = null;
-                string portalKind = null;
-                if (prefab.GetComponent<TeleportWorld>() != null)
-                {
-                    group = GroupPortals;
-                    portalKind = prefab.name == "portal_wood" ? "wood" : (prefab.name == "portal_stone" ? "stone" : prefab.name);
-                }
-                else if (prefab.GetComponent<Bed>() != null) group = GroupBeds;
-                else if (prefab.GetComponent<PrivateArea>() != null) group = GroupWards;
-                else if (prefab.GetComponent<Ship>() != null) group = GroupShips;
-                else if (prefab.GetComponent<Vagon>() != null) group = GroupCarts;
-                // Container AND Piece: placeable chests, vanilla or modded (§2.1).
-                // World-generated chests (the TreasureChest_* prefabs in
-                // locations and dungeons) carry Piece too, so they land in
-                // `total`; `player_built` (s_creator != 0) is the player-
-                // placed figure. Storm10 2026-09-22: 370 total / 0 player-
-                // built on a world nobody had placed a chest in yet.
-                else if (prefab.GetComponent<Container>() != null && prefab.GetComponent<Piece>() != null) group = GroupChests;
-                else if (prefab.GetComponent<CraftingStation>() != null) group = GroupStations;
-                if (group == null) continue;
-
-                var piece = prefab.GetComponent<Piece>();
-                string displayName = (piece != null && !string.IsNullOrEmpty(piece.m_name)) ? Companion.Loc(piece.m_name) : prefab.name;
-
-                int hash = prefab.name.GetStableHashCode();
-                map[hash] = new PrefabInfo { Group = group, PortalKind = portalKind, DisplayName = displayName };
+                group = GroupPortals;
+                portalKind = prefab.name == "portal_wood" ? "wood" : (prefab.name == "portal_stone" ? "stone" : prefab.name);
             }
-            _prefabGroups = map;
-            Companion.Log.LogInfo("[TheRavensCall] World census: classified " + map.Count + " prefab(s) across 7 groups.");
+            else if (prefab.GetComponent<Bed>() != null) group = GroupBeds;
+            else if (prefab.GetComponent<PrivateArea>() != null) group = GroupWards;
+            else if (prefab.GetComponent<Ship>() != null) group = GroupShips;
+            else if (prefab.GetComponent<Vagon>() != null) group = GroupCarts;
+            // Container AND Piece: placeable chests, vanilla or modded (§2.1).
+            // World-generated chests (the TreasureChest_* prefabs in
+            // locations and dungeons) carry Piece too, so they land in
+            // `total`; `player_built` (s_creator != 0) is the player-
+            // placed figure. Storm10 2026-09-22: 370 total / 0 player-
+            // built on a world nobody had placed a chest in yet.
+            else if (prefab.GetComponent<Container>() != null && prefab.GetComponent<Piece>() != null) group = GroupChests;
+            else if (prefab.GetComponent<CraftingStation>() != null) group = GroupStations;
+            if (group == null) return;
+
+            var piece = prefab.GetComponent<Piece>();
+            string displayName = (piece != null && !string.IsNullOrEmpty(piece.m_name)) ? Companion.Loc(piece.m_name) : prefab.name;
+
+            int hash = prefab.name.GetStableHashCode();
+            map[hash] = new PrefabInfo { Group = group, PortalKind = portalKind, DisplayName = displayName };
         }
 
         // ── Builder id → name map (§3) ──────────────────────────────────────
@@ -110,6 +105,8 @@ namespace TheRavensCall
         // session — mirrors EventFeed.Init's own per-session reset.
         internal static void Init()
         {
+            _run = null; // a count of the previous world, if one was under way, ends here unpublished
+            _runWorld = null;
             _prefabGroups = null;
             _lastRunUtc = DateTime.MinValue;
             _loggedFirstRun = false;
@@ -227,7 +224,8 @@ namespace TheRavensCall
         // _stateCache/_activityCache — HTTP server on). No-ops until the
         // configured interval has elapsed, so a full walk never runs more
         // often than once every CensusIntervalMinutes regardless of how
-        // often the poll tick itself fires (StatsPushIntervalSeconds).
+        // often the poll tick itself fires (StatsPushIntervalSeconds). Since
+        // 1.7.4 it only starts the count; Step() below does the work.
         internal static void MaybeRun()
         {
             try
@@ -235,17 +233,122 @@ namespace TheRavensCall
                 int minutes = ClampedIntervalMinutes();
                 if (minutes <= 0)
                 {
+                    _run = null; // switched off in the middle of a count: that count must not publish
                     Companion._censusCache = BuildEmptyEnvelope(false, 0);
                     return;
                 }
+                if (_run != null) return; // the last count is still under way: never two at once
 
                 if (_lastRunUtc != DateTime.MinValue && (DateTime.UtcNow - _lastRunUtc).TotalMinutes < minutes) return;
                 if (ZNetScene.instance == null || ZDOMan.instance == null) return; // world not fully up yet — try next tick
 
                 _lastRunUtc = DateTime.UtcNow;
-                Run(minutes);
+                _runWorld = ZDOMan.instance;
+                _run = Run(minutes);
             }
             catch (Exception ex) { Companion.Log.LogError("[TheRavensCall] WorldCensus.MaybeRun: " + ex.Message); }
+        }
+
+        // ── One count, many frames (1.7.4) ──────────────────────────────────
+        // Through 1.7.3 a count did all its work in one frame: 118 ms every
+        // five minutes on a small server with 846,000 objects, a stutter
+        // every player felt. Now Run() is an iterator that stops when its
+        // slice of the frame is used up and goes on in the next one. It is
+        // stepped from here, not by Unity, so an error in it is logged and
+        // ends that count only, and it cannot outlive its world.
+        private const double SliceMs = 1.0;
+        private static readonly long SliceTicks = (long)(SliceMs * Stopwatch.Frequency / 1000.0);
+        private static IEnumerator<bool> _run;  // the count under way, or null
+        private static ZDOMan _runWorld;        // the world it counts
+        private static long _sliceEnd;
+
+        private static bool SliceSpent() => Stopwatch.GetTimestamp() >= _sliceEnd;
+
+        // True from the start of a world's first count until it is published
+        // or given up. PushClient waits for it, so its first push after a
+        // boot carries a full census, as it did when the count took one frame.
+        internal static bool FirstCountRunning => _run != null && !_loggedFirstRun;
+
+        // Called every server frame from Patch_ZNetUpdate. One comparison
+        // when no count is under way.
+        internal static void Step()
+        {
+            if (_run == null) return;
+            try
+            {
+                // The world is closing or already another one: drop the count.
+                if (ZNet.instance == null || ZNet.instance.HaveStopped || ZNetScene.instance == null || ZDOMan.instance != _runWorld)
+                {
+                    _run = null;
+                    return;
+                }
+                _sliceEnd = Stopwatch.GetTimestamp() + SliceTicks;
+                if (!_run.MoveNext()) _run = null;
+            }
+            catch (Exception ex)
+            {
+                _run = null; // the next one starts at its normal time
+                Companion.Log.LogError("[TheRavensCall] WorldCensus.Run: " + ex);
+            }
+        }
+
+        // ── Standing still in a table that does not ─────────────────────────
+        // Between two slices objects come and go, and a normal foreach over
+        // the table throws after any change. Copying the table first is what
+        // 1.7.3 got rid of. Instead only a number is kept: the slot the next
+        // slice starts at. .NET's Dictionary keeps its entries in one array;
+        // an entry stays in its slot for as long as it is in the table (also
+        // when the table grows), a removed entry frees its slot, a new one
+        // takes a free slot or the end. So walking the slots in order visits
+        // every object that is there the whole time exactly once; one that
+        // comes or goes during the count is seen once or not at all; none is
+        // seen twice. No ZDO reference is kept between slices either, because
+        // ZDOPool hands a destroyed ZDO out again as another object.
+        //
+        // The enumerator's own position is private, so it is read and set by
+        // reflection, once per slice. SlotsHold() proves the rule above on a
+        // small table before the first use; if a future runtime works
+        // differently, the count goes back to one frame, which is always right.
+        private static readonly FieldInfo SlotField =
+            typeof(Dictionary<ZDOID, ZDO>.Enumerator).GetField("_index", BindingFlags.NonPublic | BindingFlags.Instance);
+        private static bool? _canPause;
+
+        private static Dictionary<ZDOID, ZDO>.Enumerator EnumerateFrom(Dictionary<ZDOID, ZDO> table, int slot)
+        {
+            object boxed = table.GetEnumerator();
+            SlotField.SetValue(boxed, slot);
+            return (Dictionary<ZDOID, ZDO>.Enumerator)boxed;
+        }
+
+        private static int SlotOf(Dictionary<ZDOID, ZDO>.Enumerator e) => (int)SlotField.GetValue(e);
+
+        private static bool SlotsHold()
+        {
+            try
+            {
+                if (SlotField == null || SlotField.FieldType != typeof(int)) return false;
+                var table = new Dictionary<ZDOID, ZDO>();
+                for (uint i = 1; i <= 8; i++) table.Add(new ZDOID(0L, i), null);
+
+                var seen = new int[101];
+                var e = table.GetEnumerator();
+                for (int i = 0; i < 4; i++) { e.MoveNext(); seen[e.Current.Key.ID]++; }
+                int slot = SlotOf(e);
+
+                // One removed that was seen, one that was not; then enough new
+                // ones to fill both slots and to make the table grow.
+                table.Remove(new ZDOID(0L, 2));
+                table.Remove(new ZDOID(0L, 7));
+                for (uint i = 9; i <= 100; i++) table.Add(new ZDOID(0L, i), null);
+
+                e = EnumerateFrom(table, slot);
+                while (e.MoveNext()) seen[e.Current.Key.ID]++;
+
+                for (int i = 1; i <= 8; i++) if (seen[i] != (i == 7 ? 0 : 1)) return false;
+                for (int i = 9; i <= 100; i++) if (seen[i] > 1) return false;
+                return true;
+            }
+            catch { return false; }
         }
 
         // ── Per-builder / per-list row shapes ───────────────────────────────
@@ -270,170 +373,236 @@ namespace TheRavensCall
         private class BedRow { public string Owner; public long BuilderId; public string BuilderName; public int X, Z; }
         private class WardRow { public long BuilderId; public string BuilderName; public bool Enabled; public int X, Z; }
 
-        private static void Run(int intervalMinutes)
+        // What one count has found so far.
+        private class Tally
         {
-            try
+            public int Scanned;
+            public readonly Dictionary<string, int[]> Totals = new Dictionary<string, int[]>(); // group -> [total, player_built]
+            public readonly Dictionary<long, BuilderRow> Builders = new Dictionary<long, BuilderRow>();
+            public readonly List<PortalRow> Portals = new List<PortalRow>();
+            public readonly List<BedRow> Beds = new List<BedRow>();
+            public readonly List<WardRow> Wards = new List<WardRow>();
+            public Tally() { foreach (var g in GroupOrder) Totals[g] = new int[2]; }
+        }
+
+        // The clock is read once per this many objects, not for each.
+        private const int ObjectsPerClockLook = 64;
+
+        // Counts objects from the given slot on until the slice is used up.
+        // True when the end of the table is reached.
+        private static bool CountSlice(Dictionary<ZDOID, ZDO> table, ref int slot, Tally tally)
+        {
+            var e = slot == 0 ? table.GetEnumerator() : EnumerateFrom(table, slot);
+            while (e.MoveNext())
             {
-                EnsurePrefabGroups();
-                if (_prefabGroups == null) return; // ZNetScene disappeared mid-tick; try again next time
-
-                // duration_ms is the walk itself: prefab classification (one-
-                // off, above) and the player_ids.json write (after sw.Stop())
-                // stay outside the clock (review 2026-09-22).
-                var sw = Stopwatch.StartNew();
-
-                var allZdos = Companion.GetAllZDOs();
-                if (allZdos.Count == 0 && ZDOMan.instance != null && !_warnedEmptyZdos)
+                CountObject(e.Current.Value, tally);
+                if (++tally.Scanned % ObjectsPerClockLook == 0 && _canPause == true && SliceSpent())
                 {
-                    _warnedEmptyZdos = true;
-                    Companion.Log.LogWarning("[TheRavensCall] World census: GetAllZDOs() returned 0 objects while ZDOMan.instance exists — the reflected field may have been renamed by a game update.");
-                }
-
-                // Free name source #1 (§3): every ready peer, matched against
-                // the character ZDO's own playerID.
-                foreach (var p in Plugin.GetConnectedPlayers())
-                    NoteBuilder(p.playerID, p.name);
-
-                var totals = new Dictionary<string, int[]>(); // group -> [total, player_built]
-                foreach (var g in GroupOrder) totals[g] = new int[2];
-
-                var builders = new Dictionary<long, BuilderRow>();
-                var portals = new List<PortalRow>();
-                var beds = new List<BedRow>();
-                var wards = new List<WardRow>();
-
-                foreach (var zdo in allZdos)
-                {
-                    long creator = zdo.GetLong(ZDOVars.s_creator, 0L);
-                    bool isGroupMember = _prefabGroups.TryGetValue(zdo.GetPrefab(), out PrefabInfo info);
-
-                    BuilderRow row = null;
-                    if (creator != 0)
-                    {
-                        if (!builders.TryGetValue(creator, out row))
-                        {
-                            row = new BuilderRow { Id = creator };
-                            builders[creator] = row;
-                        }
-                        row.Pieces++; // every object this creator placed, any prefab (§2.1)
-                    }
-
-                    if (!isGroupMember) continue;
-
-                    var t = totals[info.Group];
-                    t[0]++;
-                    if (creator != 0) t[1]++;
-                    if (row != null) row.Increment(info.Group);
-
-                    Vector3 pos = zdo.GetPosition();
-                    int x = Mathf.RoundToInt(pos.x);
-                    int z = Mathf.RoundToInt(pos.z);
-
-                    if (info.Group == GroupPortals)
-                    {
-                        string tag = zdo.GetString(ZDOVars.s_tag, "");
-                        bool connected = zdo.GetConnectionZDOID(ZDOExtraData.ConnectionType.Portal) != ZDOID.None;
-                        portals.Add(new PortalRow { Tag = tag, Kind = info.PortalKind, BuilderId = creator, Connected = connected, X = x, Z = z });
-                    }
-                    else if (info.Group == GroupBeds)
-                    {
-                        long ownerId = zdo.GetLong(ZDOVars.s_owner, 0L);
-                        string ownerName = zdo.GetString(ZDOVars.s_ownerName, "");
-                        // Free name source #2 (§3): a claimed bed's owner pair.
-                        if (ownerId != 0 && !string.IsNullOrEmpty(ownerName)) NoteBuilder(ownerId, ownerName);
-                        beds.Add(new BedRow { Owner = string.IsNullOrEmpty(ownerName) ? null : ownerName, BuilderId = creator, X = x, Z = z });
-                    }
-                    else if (info.Group == GroupWards)
-                    {
-                        // PrivateArea keeps its own creatorName on the ZDO (§2);
-                        // used directly, with the persisted id map only as a
-                        // fallback when that field is empty (an older ward
-                        // placed before the field existed).
-                        string creatorName = zdo.GetString(ZDOVars.s_creatorName, "");
-                        bool enabled = zdo.GetBool(ZDOVars.s_enabled, false);
-                        // Free name source #3 (mirrors the bed branch above):
-                        // a ward's own creatorName pair, so the same builder
-                        // isn't "Nomad" here and "Unknown (id …)" in
-                        // builders[]/portals[]/beds[] on the same census
-                        // (review 2026-09-22).
-                        if (creator != 0 && !string.IsNullOrEmpty(creatorName)) NoteBuilder(creator, creatorName);
-                        wards.Add(new WardRow { BuilderId = creator, BuilderName = string.IsNullOrEmpty(creatorName) ? null : creatorName, Enabled = enabled, X = x, Z = z });
-                    }
-                }
-
-                // Second, cheap pass over the (bounded) result collections —
-                // resolves every builder id against the id map now that
-                // every free source this run could add (peers above, bed
-                // owners during the walk) has already been noted. Avoids a
-                // second walk of the full (hundreds-of-thousands) ZDO list
-                // just to get name-resolution ordering right.
-                foreach (var row in builders.Values) row.Name = ResolveName(row.Id);
-                foreach (var p in portals) p.BuilderName = ResolveName(p.BuilderId);
-                foreach (var b in beds) b.BuilderName = ResolveName(b.BuilderId);
-                foreach (var w in wards) if (w.BuilderName == null) w.BuilderName = ResolveName(w.BuilderId);
-
-                int unknownBuilders = 0;
-                foreach (var row in builders.Values) if (row.Name == null) unknownBuilders++;
-
-                var builderList = new List<BuilderRow>(builders.Values);
-                // Sorted by pieces descending then name (§5); unknown (null)
-                // names sort after every known name, id as a final tiebreak.
-                builderList.Sort((a, b) =>
-                {
-                    int c = b.Pieces.CompareTo(a.Pieces);
-                    return c != 0 ? c : CompareNameThenId(a.Name, a.Id, b.Name, b.Id);
-                });
-
-                // Sorted by tag (ordinal, case-insensitive) then builder (§5).
-                portals.Sort((a, b) =>
-                {
-                    int c = string.Compare(a.Tag ?? "", b.Tag ?? "", StringComparison.OrdinalIgnoreCase);
-                    return c != 0 ? c : CompareNameThenId(a.BuilderName, a.BuilderId, b.BuilderName, b.BuilderId);
-                });
-                // Sorted by builder then x (§5).
-                beds.Sort((a, b) =>
-                {
-                    int c = CompareNameThenId(a.BuilderName, a.BuilderId, b.BuilderName, b.BuilderId);
-                    return c != 0 ? c : a.X.CompareTo(b.X);
-                });
-                wards.Sort((a, b) =>
-                {
-                    int c = CompareNameThenId(a.BuilderName, a.BuilderId, b.BuilderName, b.BuilderId);
-                    return c != 0 ? c : a.X.CompareTo(b.X);
-                });
-
-                // 500-row caps (§5) — trim and flag; log once per list per run.
-                bool portalsTruncated = portals.Count > MaxListRows;
-                bool bedsTruncated = beds.Count > MaxListRows;
-                bool wardsTruncated = wards.Count > MaxListRows;
-                if (portalsTruncated) portals.RemoveRange(MaxListRows, portals.Count - MaxListRows);
-                if (bedsTruncated) beds.RemoveRange(MaxListRows, beds.Count - MaxListRows);
-                if (wardsTruncated) wards.RemoveRange(MaxListRows, wards.Count - MaxListRows);
-                if (portalsTruncated && !_warnedPortalsTruncated) { _warnedPortalsTruncated = true; Companion.Log.LogWarning("[TheRavensCall] World census: portals list truncated to " + MaxListRows + " rows."); }
-                if (bedsTruncated && !_warnedBedsTruncated) { _warnedBedsTruncated = true; Companion.Log.LogWarning("[TheRavensCall] World census: beds list truncated to " + MaxListRows + " rows."); }
-                if (wardsTruncated && !_warnedWardsTruncated) { _warnedWardsTruncated = true; Companion.Log.LogWarning("[TheRavensCall] World census: wards list truncated to " + MaxListRows + " rows."); }
-
-                sw.Stop();
-                long ms = sw.ElapsedMilliseconds;
-                PersistIdsIfDirty();
-                string generatedAt = DateTime.UtcNow.ToString("o");
-
-                string json = BuildJson(generatedAt, intervalMinutes, allZdos.Count, ms, totals, builderList, unknownBuilders,
-                    portals, portalsTruncated, beds, bedsTruncated, wards, wardsTruncated);
-                Companion._censusCache = json;
-
-                if (!_loggedFirstRun)
-                {
-                    _loggedFirstRun = true;
-                    Companion.Log.LogInfo("[TheRavensCall] World census: " + allZdos.Count + " objects in " + ms + " ms.");
-                }
-                if (ms > 250 && !_warnedSlowRun)
-                {
-                    _warnedSlowRun = true;
-                    Companion.Log.LogWarning("[TheRavensCall] World census: scan took " + ms + " ms (> 250 ms) for " + allZdos.Count + " objects. Logged once per session.");
+                    slot = SlotOf(e);
+                    return false;
                 }
             }
-            catch (Exception ex) { Companion.Log.LogError("[TheRavensCall] WorldCensus.Run: " + ex); }
+            return true;
+        }
+
+        private static void CountObject(ZDO zdo, Tally tally)
+        {
+            long creator = zdo.GetLong(ZDOVars.s_creator, 0L);
+            bool isGroupMember = _prefabGroups.TryGetValue(zdo.GetPrefab(), out PrefabInfo info);
+
+            BuilderRow row = null;
+            if (creator != 0)
+            {
+                if (!tally.Builders.TryGetValue(creator, out row))
+                {
+                    row = new BuilderRow { Id = creator };
+                    tally.Builders[creator] = row;
+                }
+                row.Pieces++; // every object this creator placed, any prefab (§2.1)
+            }
+
+            if (!isGroupMember) return;
+
+            var t = tally.Totals[info.Group];
+            t[0]++;
+            if (creator != 0) t[1]++;
+            if (row != null) row.Increment(info.Group);
+
+            Vector3 pos = zdo.GetPosition();
+            int x = Mathf.RoundToInt(pos.x);
+            int z = Mathf.RoundToInt(pos.z);
+
+            if (info.Group == GroupPortals)
+            {
+                string tag = zdo.GetString(ZDOVars.s_tag, "");
+                bool connected = zdo.GetConnectionZDOID(ZDOExtraData.ConnectionType.Portal) != ZDOID.None;
+                tally.Portals.Add(new PortalRow { Tag = tag, Kind = info.PortalKind, BuilderId = creator, Connected = connected, X = x, Z = z });
+            }
+            else if (info.Group == GroupBeds)
+            {
+                long ownerId = zdo.GetLong(ZDOVars.s_owner, 0L);
+                string ownerName = zdo.GetString(ZDOVars.s_ownerName, "");
+                // Free name source #2 (§3): a claimed bed's owner pair.
+                if (ownerId != 0 && !string.IsNullOrEmpty(ownerName)) NoteBuilder(ownerId, ownerName);
+                tally.Beds.Add(new BedRow { Owner = string.IsNullOrEmpty(ownerName) ? null : ownerName, BuilderId = creator, X = x, Z = z });
+            }
+            else if (info.Group == GroupWards)
+            {
+                // PrivateArea keeps its own creatorName on the ZDO (§2);
+                // used directly, with the persisted id map only as a
+                // fallback when that field is empty (an older ward
+                // placed before the field existed).
+                string creatorName = zdo.GetString(ZDOVars.s_creatorName, "");
+                bool enabled = zdo.GetBool(ZDOVars.s_enabled, false);
+                // Free name source #3 (mirrors the bed branch above):
+                // a ward's own creatorName pair, so the same builder
+                // isn't "Nomad" here and "Unknown (id …)" in
+                // builders[]/portals[]/beds[] on the same census
+                // (review 2026-09-22).
+                if (creator != 0 && !string.IsNullOrEmpty(creatorName)) NoteBuilder(creator, creatorName);
+                tally.Wards.Add(new WardRow { BuilderId = creator, BuilderName = string.IsNullOrEmpty(creatorName) ? null : creatorName, Enabled = enabled, X = x, Z = z });
+            }
+        }
+
+        // One count, from start to published. Every `yield` hands the rest of
+        // the frame back to the server; Step() goes on from there.
+        private static IEnumerator<bool> Run(int intervalMinutes)
+        {
+            if (_prefabGroups == null)
+            {
+                var prefabs = ZNetScene.instance.m_prefabs;
+                var map = new Dictionary<int, PrefabInfo>();
+                for (int i = 0; i < prefabs.Count; i++)
+                {
+                    ClassifyPrefab(prefabs[i], map);
+                    if (SliceSpent()) yield return true;
+                }
+                _prefabGroups = map;
+                Companion.Log.LogInfo("[TheRavensCall] World census: classified " + map.Count + " prefab(s) across 7 groups.");
+                yield return true;
+            }
+            if (_canPause == null)
+            {
+                _canPause = SlotsHold();
+                if (_canPause == false)
+                    Companion.Log.LogWarning("[TheRavensCall] World census: this game build's object table cannot be read in parts, so each count runs in one frame, as in 1.7.3.");
+            }
+
+            // duration_ms is the server time the walk itself used, added up
+            // over its slices and without the waiting between them: prefab
+            // classification (one-off, above) and the player_ids.json write
+            // (after sw.Stop()) stay outside the clock (review 2026-09-22).
+            var sw = Stopwatch.StartNew();
+
+            var table = Companion.GetZDODictionary();
+            if ((table == null || table.Count == 0) && !_warnedEmptyZdos)
+            {
+                _warnedEmptyZdos = true;
+                Companion.Log.LogWarning("[TheRavensCall] World census: GetZDODictionary() returned 0 objects while ZDOMan.instance exists — the reflected field may have been renamed by a game update.");
+            }
+
+            // Free name source #1 (§3): every ready peer, matched against
+            // the character ZDO's own playerID.
+            foreach (var p in Plugin.GetConnectedPlayers())
+                NoteBuilder(p.playerID, p.name);
+
+            var tally = new Tally();
+            int slot = 0;
+            if (table != null)
+            {
+                while (!CountSlice(table, ref slot, tally))
+                {
+                    sw.Stop();
+                    yield return true;
+                    sw.Start();
+                    if (table.Count == 0) yield break; // emptied under us: the world is being unloaded
+                }
+            }
+
+            // The lists are short next to the world: with all three over the
+            // 500-row cap, names and sorting took 1.1 ms and the JSON 0.9 ms
+            // where the whole walk took 60. So each gets one frame of its own.
+            sw.Stop();
+            yield return true;
+            sw.Start();
+
+            var portals = tally.Portals;
+            var beds = tally.Beds;
+            var wards = tally.Wards;
+
+            // Second, cheap pass over the (bounded) result collections —
+            // resolves every builder id against the id map now that
+            // every free source this run could add (peers above, bed
+            // owners during the walk) has already been noted. Avoids a
+            // second walk of the full (hundreds-of-thousands) ZDO list
+            // just to get name-resolution ordering right.
+            foreach (var row in tally.Builders.Values) row.Name = ResolveName(row.Id);
+            foreach (var p in portals) p.BuilderName = ResolveName(p.BuilderId);
+            foreach (var b in beds) b.BuilderName = ResolveName(b.BuilderId);
+            foreach (var w in wards) if (w.BuilderName == null) w.BuilderName = ResolveName(w.BuilderId);
+
+            int unknownBuilders = 0;
+            foreach (var row in tally.Builders.Values) if (row.Name == null) unknownBuilders++;
+
+            var builderList = new List<BuilderRow>(tally.Builders.Values);
+            // Sorted by pieces descending then name (§5); unknown (null)
+            // names sort after every known name, id as a final tiebreak.
+            builderList.Sort((a, b) =>
+            {
+                int c = b.Pieces.CompareTo(a.Pieces);
+                return c != 0 ? c : CompareNameThenId(a.Name, a.Id, b.Name, b.Id);
+            });
+
+            // Sorted by tag (ordinal, case-insensitive) then builder (§5).
+            portals.Sort((a, b) =>
+            {
+                int c = string.Compare(a.Tag ?? "", b.Tag ?? "", StringComparison.OrdinalIgnoreCase);
+                return c != 0 ? c : CompareNameThenId(a.BuilderName, a.BuilderId, b.BuilderName, b.BuilderId);
+            });
+            // Sorted by builder then x (§5).
+            beds.Sort((a, b) =>
+            {
+                int c = CompareNameThenId(a.BuilderName, a.BuilderId, b.BuilderName, b.BuilderId);
+                return c != 0 ? c : a.X.CompareTo(b.X);
+            });
+            wards.Sort((a, b) =>
+            {
+                int c = CompareNameThenId(a.BuilderName, a.BuilderId, b.BuilderName, b.BuilderId);
+                return c != 0 ? c : a.X.CompareTo(b.X);
+            });
+
+            // 500-row caps (§5) — trim and flag; log once per list per run.
+            bool portalsTruncated = portals.Count > MaxListRows;
+            bool bedsTruncated = beds.Count > MaxListRows;
+            bool wardsTruncated = wards.Count > MaxListRows;
+            if (portalsTruncated) portals.RemoveRange(MaxListRows, portals.Count - MaxListRows);
+            if (bedsTruncated) beds.RemoveRange(MaxListRows, beds.Count - MaxListRows);
+            if (wardsTruncated) wards.RemoveRange(MaxListRows, wards.Count - MaxListRows);
+            if (portalsTruncated && !_warnedPortalsTruncated) { _warnedPortalsTruncated = true; Companion.Log.LogWarning("[TheRavensCall] World census: portals list truncated to " + MaxListRows + " rows."); }
+            if (bedsTruncated && !_warnedBedsTruncated) { _warnedBedsTruncated = true; Companion.Log.LogWarning("[TheRavensCall] World census: beds list truncated to " + MaxListRows + " rows."); }
+            if (wardsTruncated && !_warnedWardsTruncated) { _warnedWardsTruncated = true; Companion.Log.LogWarning("[TheRavensCall] World census: wards list truncated to " + MaxListRows + " rows."); }
+
+            sw.Stop();
+            long ms = sw.ElapsedMilliseconds;
+            yield return true;
+
+            PersistIdsIfDirty();
+            string generatedAt = DateTime.UtcNow.ToString("o");
+
+            string json = BuildJson(generatedAt, intervalMinutes, tally.Scanned, ms, tally.Totals, builderList, unknownBuilders,
+                portals, portalsTruncated, beds, bedsTruncated, wards, wardsTruncated);
+            Companion._censusCache = json;
+
+            if (!_loggedFirstRun)
+            {
+                _loggedFirstRun = true;
+                Companion.Log.LogInfo("[TheRavensCall] World census: " + tally.Scanned + " objects in " + ms + " ms.");
+            }
+            if (ms > 250 && !_warnedSlowRun)
+            {
+                _warnedSlowRun = true;
+                Companion.Log.LogWarning("[TheRavensCall] World census: scan took " + ms + " ms (> 250 ms) for " + tally.Scanned + " objects. Logged once per session.");
+            }
         }
 
         private static int CompareNameThenId(string aName, long aId, string bName, long bId)

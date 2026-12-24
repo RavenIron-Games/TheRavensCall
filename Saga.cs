@@ -33,7 +33,7 @@ namespace TheRavensCall
     {
         public const string PluginGUID = "com.raveniron.theravenscall";
         public const string PluginName = "TheRavensCall";
-        public const string PluginVersion = "1.7.2";
+        public const string PluginVersion = "1.7.4";
 
         internal static ManualLogSource Log;
         internal static Plugin Instance;
@@ -562,6 +562,8 @@ namespace TheRavensCall
 
             try { LoreSystem.Tick(Time.deltaTime); }
             catch (Exception ex) { Plugin.Log.LogWarning($"[TheRavensCall] Lore tick error: {ex.Message}"); }
+
+            WorldCensus.Step(); // a slice of the count under way, if any; catches its own faults
 
             _timer += Time.deltaTime;
             if (_timer < Mathf.Max(1f, Plugin.StatsPushIntervalSeconds.Value)) return;

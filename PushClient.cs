@@ -240,6 +240,10 @@ namespace TheRavensCall
                 _nextAllowedAttemptUtc = DateTime.MinValue;
                 Plugin.Log.LogWarning("[TheRavensCall] System clock stepped backwards — push schedule reset.");
             }
+            // The world's first count is spread over many frames since 1.7.4.
+            // Wait for it, or the first push after a boot would replace the
+            // receiver's census with the empty envelope.
+            if (WorldCensus.FirstCountRunning) return;
             if (_lastAttemptUtc != DateTime.MinValue && (now - _lastAttemptUtc).TotalSeconds < _effectiveIntervalSeconds) return;
             if (now < _nextAllowedAttemptUtc) return; // backoff, a 429's Retry-After, or a config-refusal's 15-minute retry
 

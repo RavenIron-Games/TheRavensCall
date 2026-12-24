@@ -939,31 +939,32 @@ namespace TheRavensCall
             return v;
         }
 
+        private static readonly System.Reflection.FieldInfo s_zdoDictField =
+            typeof(ZDOMan).GetField("m_objectsByID",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+
         // Reflects ZDOMan's own object table (ZDOMan.m_objectsByID, private)
         // — nothing public enumerates every ZDO in the loaded world. Used by
         // TimerTracker (client-era, dead on a dedicated server — see its own
-        // comment) and, since 1.5.0, by WorldCensus's own walk. internal
-        // (moved here from TimerTracker in 1.5.0) so WorldCensus can call it
-        // as Companion.GetAllZDOs(). Returns an empty list, silently, on any
-        // reflection failure; WorldCensus logs one warning the first time
-        // that happens while ZDOMan.instance still exists, so a future game
-        // build that renames the field is visible in the log instead of
-        // silently reporting a zero census.
-        internal static List<ZDO> GetAllZDOs()
+        // comment) and, since 1.5.0, by WorldCensus's own walk. Returns the
+        // live dictionary directly (read-only on the main thread) so callers
+        // iterate Values via the zero-allocation struct enumerator instead of
+        // copying millions of ZDO references into a fresh List<ZDO> every run
+        // (1.7.3: eliminated the ~56 MiB contiguous array allocation per census
+        // tick on large worlds that fragmented Mono's non-compacting Boehm GC).
+        // Returns null, silently, on any reflection failure; WorldCensus logs
+        // one warning the first time that happens while ZDOMan.instance still
+        // exists, so a future game build that renames the field is visible in
+        // the log instead of silently reporting a zero census.
+        internal static System.Collections.Generic.Dictionary<ZDOID, ZDO> GetZDODictionary()
         {
-            var result = new List<ZDO>();
             try
             {
-                var field = typeof(ZDOMan).GetField("m_objectsByID",
-                    System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-                if (field != null)
-                {
-                    var dict = field.GetValue(ZDOMan.instance) as System.Collections.Generic.Dictionary<ZDOID, ZDO>;
-                    if (dict != null) { result.AddRange(dict.Values); return result; }
-                }
+                if (ZDOMan.instance == null || s_zdoDictField == null) return null;
+                return s_zdoDictField.GetValue(ZDOMan.instance) as System.Collections.Generic.Dictionary<ZDOID, ZDO>;
             }
             catch { }
-            return result;
+            return null;
         }
     }
 
@@ -1146,7 +1147,7 @@ namespace TheRavensCall
 
             double now = ZNet.instance.GetTimeSeconds();
             long unixNow = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            var allZDOs = Companion.GetAllZDOs();
+            var zdoDict = Companion.GetZDODictionary();
 
 
             var fermenters = new System.Text.StringBuilder();
@@ -1193,11 +1194,12 @@ namespace TheRavensCall
 
             // ── Smelters / Kilns ──
             bool firstS = true;
+            if (zdoDict != null)
             foreach (var kv in SMELTER_NAMES)
             {
                 int sHash = PrefabHash(kv.Key);
                 float spp = SMELTER_SPP.TryGetValue(kv.Key, out float sv) ? sv : 15f;
-                foreach (var zdo in allZDOs)
+                foreach (var zdo in zdoDict.Values)
                 {
                     if (zdo.GetPrefab() != sHash) continue;
                     if (playerID != 0 && zdo.GetLong(ZDOVars.s_creator, 0L) != playerID) continue;
@@ -1231,9 +1233,9 @@ namespace TheRavensCall
             // ── Beehives ──
             int beeHash = PrefabHash("piece_beehive");
             bool firstB = true;
-            if (beeHash != 0)
+            if (beeHash != 0 && zdoDict != null)
             {
-                foreach (var zdo in allZDOs)
+                foreach (var zdo in zdoDict.Values)
                 {
                     if (zdo.GetPrefab() != beeHash) continue;
                     if (playerID != 0 && zdo.GetLong(ZDOVars.s_creator, 0L) != playerID) continue;
@@ -1256,13 +1258,14 @@ namespace TheRavensCall
 
             // ── Plants ──
             bool firstP = true;
+            if (zdoDict != null)
             foreach (var kv in PLANT_NAMES)
             {
                 int pHash = PrefabHash(kv.Key);
                 float growTime = PLANT_GROW_TIMES.TryGetValue(kv.Key, out float gt) ? gt : 4000f;
                 int ready = 0, growing = 0;
                 float totalRemaining = 0f;
-                foreach (var zdo in allZDOs)
+                foreach (var zdo in zdoDict.Values)
                 {
                     if (zdo.GetPrefab() != pHash) continue;
                     if (playerID != 0 && zdo.GetLong(ZDOVars.s_creator, 0L) != playerID) continue;
@@ -1288,9 +1291,9 @@ namespace TheRavensCall
             int sapHash = PrefabHash("piece_sapcollector");
             var sapCollectors = new System.Text.StringBuilder();
             bool firstSap = true;
-            if (sapHash != 0)
+            if (sapHash != 0 && zdoDict != null)
             {
-                foreach (var zdo in allZDOs)
+                foreach (var zdo in zdoDict.Values)
                 {
                     if (zdo.GetPrefab() != sapHash) continue;
                     if (playerID != 0 && zdo.GetLong(ZDOVars.s_creator, 0L) != playerID) continue;
